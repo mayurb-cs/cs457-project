@@ -1,0 +1,388 @@
+CS 457 Sprint 3 - Co-op Hangman execution log
+Three terminals on one machine (localhost / 127.0.0.1), server on TCP 5050.
+Client input typed by the player is shown after each prompt.
+
+########################################################################
+# TERMINAL 1 - SERVER
+########################################################################
+$ python3 server.py -p 5050
+16:07:54 [NET] Listening on 0.0.0.0:5050 (TCP, 30 words loaded)
+16:07:54 [FSM] INIT -> LOBBY  (bound and listening)
+16:07:54 [NET] Press Ctrl-C to stop the server
+16:07:54 [NET] Connection from 127.0.0.1:41574 (1 open)
+16:07:54 [RX] 127.0.0.1:41574 -> {"type":"JOIN","v":1,"username":"alice"}
+16:07:54 [LOBBY] alice took seat 1 (1/2)
+16:07:54 [TX] alice(P1) <- WELCOME
+16:07:54 [TX] alice(P1) <- LOBBY_WAIT
+16:07:54 [FSM] LOBBY -> LOBBY  (JOIN accepted (1 of 2))
+16:07:55 [NET] Connection from 127.0.0.1:41580 (2 open)
+16:07:55 [RX] 127.0.0.1:41580 -> {"type":"JOIN","v":1,"username":"bob"}
+16:07:55 [LOBBY] bob took seat 2 (2/2)
+16:07:55 [TX] bob(P2) <- WELCOME
+16:07:55 [TX] alice(P1) <- LOBBY_WAIT
+16:07:55 [TX] bob(P2) <- LOBBY_WAIT
+16:07:55 [FSM] LOBBY -> LOBBY  (JOIN accepted (2 of 2))
+16:07:55 [FSM] LOBBY -> GAME_START  (second JOIN accepted (2 of 2))
+16:07:55 [GAME] Round 1: hidden word 'bandwidth' (9 letters), Player 2 goes first
+16:07:55 [TX] alice(P1) <- GAME_START
+16:07:55 [TX] bob(P2) <- GAME_START
+16:07:55 [FSM] GAME_START -> PLAYER_TURN  (first turn, Player 2 to move)
+16:07:55 [TX] alice(P1) <- STATE_UPDATE
+16:07:55 [TX] bob(P2) <- STATE_UPDATE
+16:07:55 [RX] bob(P2) -> {"type":"GUESS","v":1,"seq":1,"kind":"letter","value":"e"}
+16:07:55 [FSM] PLAYER_TURN -> EVALUATE_MOVE  (GUESS from bob(P2))
+16:07:55 [GAME] bob(P2) guessed letter 'e': MISS  masked=_________ strikes=1/6
+16:07:55 [FSM] EVALUATE_MOVE -> CHECK_GAME_END  (valid move applied)
+16:07:55 [FSM] CHECK_GAME_END -> PLAYER_TURN  (round continues, Player 1 to move)
+16:07:55 [TX] alice(P1) <- STATE_UPDATE
+16:07:55 [TX] bob(P2) <- STATE_UPDATE
+16:07:57 [RX] alice(P1) -> {"type":"GUESS","v":1,"seq":1,"kind":"letter","value":"a"}
+16:07:57 [FSM] PLAYER_TURN -> EVALUATE_MOVE  (GUESS from alice(P1))
+16:07:57 [GAME] alice(P1) guessed letter 'a': HIT  masked=_a_______ strikes=1/6
+16:07:57 [FSM] EVALUATE_MOVE -> CHECK_GAME_END  (valid move applied)
+16:07:57 [FSM] CHECK_GAME_END -> PLAYER_TURN  (round continues, Player 2 to move)
+16:07:57 [TX] alice(P1) <- STATE_UPDATE
+16:07:57 [TX] bob(P2) <- STATE_UPDATE
+16:07:58 [RX] bob(P2) -> {"type":"GUESS","v":1,"seq":2,"kind":"letter","value":"o"}
+16:07:58 [FSM] PLAYER_TURN -> EVALUATE_MOVE  (GUESS from bob(P2))
+16:07:58 [GAME] bob(P2) guessed letter 'o': MISS  masked=_a_______ strikes=2/6
+16:07:58 [FSM] EVALUATE_MOVE -> CHECK_GAME_END  (valid move applied)
+16:07:58 [FSM] CHECK_GAME_END -> PLAYER_TURN  (round continues, Player 1 to move)
+16:07:58 [TX] alice(P1) <- STATE_UPDATE
+16:07:58 [TX] bob(P2) <- STATE_UPDATE
+16:07:59 [RX] alice(P1) -> {"type":"GUESS","v":1,"seq":2,"kind":"letter","value":"i"}
+16:07:59 [FSM] PLAYER_TURN -> EVALUATE_MOVE  (GUESS from alice(P1))
+16:07:59 [GAME] alice(P1) guessed letter 'i': HIT  masked=_a___i___ strikes=2/6
+16:07:59 [FSM] EVALUATE_MOVE -> CHECK_GAME_END  (valid move applied)
+16:07:59 [FSM] CHECK_GAME_END -> PLAYER_TURN  (round continues, Player 2 to move)
+16:07:59 [TX] alice(P1) <- STATE_UPDATE
+16:07:59 [TX] bob(P2) <- STATE_UPDATE
+16:08:01 [RX] bob(P2) -> {"type":"GUESS","v":1,"seq":3,"kind":"word","value":"bandwidth"}
+16:08:01 [FSM] PLAYER_TURN -> EVALUATE_MOVE  (GUESS from bob(P2))
+16:08:01 [GAME] bob(P2) guessed word 'bandwidth': HIT  masked=bandwidth strikes=2/6
+16:08:01 [FSM] EVALUATE_MOVE -> CHECK_GAME_END  (valid move applied)
+16:08:01 [FSM] CHECK_GAME_END -> GAME_OVER  (WIN (WORD_GUESSED))
+16:08:01 [TX] alice(P1) <- GAME_OVER
+16:08:01 [TX] bob(P2) <- GAME_OVER
+16:08:01 [FSM] GAME_OVER -> CLEANUP  (rematch vote open for 30s)
+16:08:02 [RX] alice(P1) -> {"type":"REMATCH","v":1}
+16:08:02 [GAME] alice(P1) voted REMATCH (1/2)
+16:08:03 [RX] bob(P2) -> {"type":"REMATCH","v":1}
+16:08:03 [GAME] bob(P2) voted REMATCH (2/2)
+16:08:03 [FSM] CLEANUP -> GAME_START  (both players voted REMATCH)
+16:08:03 [GAME] Round 2: hidden word 'transport' (9 letters), Player 1 goes first
+16:08:03 [TX] alice(P1) <- GAME_START
+16:08:03 [TX] bob(P2) <- GAME_START
+16:08:03 [FSM] GAME_START -> PLAYER_TURN  (first turn, Player 1 to move)
+16:08:03 [TX] alice(P1) <- STATE_UPDATE
+16:08:03 [TX] bob(P2) <- STATE_UPDATE
+16:08:03 [RX] alice(P1) -> {"type":"GUESS","v":1,"seq":3,"kind":"letter","value":"e"}
+16:08:03 [FSM] PLAYER_TURN -> EVALUATE_MOVE  (GUESS from alice(P1))
+16:08:03 [GAME] alice(P1) guessed letter 'e': MISS  masked=_________ strikes=1/6
+16:08:03 [FSM] EVALUATE_MOVE -> CHECK_GAME_END  (valid move applied)
+16:08:03 [FSM] CHECK_GAME_END -> PLAYER_TURN  (round continues, Player 2 to move)
+16:08:03 [TX] alice(P1) <- STATE_UPDATE
+16:08:03 [TX] bob(P2) <- STATE_UPDATE
+16:08:04 [RX] bob(P2) -> {"type":"GUESS","v":1,"seq":4,"kind":"letter","value":"a"}
+16:08:04 [FSM] PLAYER_TURN -> EVALUATE_MOVE  (GUESS from bob(P2))
+16:08:04 [GAME] bob(P2) guessed letter 'a': HIT  masked=__a______ strikes=1/6
+16:08:04 [FSM] EVALUATE_MOVE -> CHECK_GAME_END  (valid move applied)
+16:08:04 [FSM] CHECK_GAME_END -> PLAYER_TURN  (round continues, Player 1 to move)
+16:08:04 [TX] alice(P1) <- STATE_UPDATE
+16:08:04 [TX] bob(P2) <- STATE_UPDATE
+16:08:05 [RX] alice(P1) -> {"type":"DISCONNECT","v":1,"reason":"QUIT"}
+16:08:05 [NET] alice(P1) sent DISCONNECT (QUIT)
+16:08:05 [NET] Closed alice(P1) (QUIT), 1 open
+16:08:05 [LOBBY] alice left the game (QUIT)
+16:08:05 [FSM] PLAYER_TURN -> GAME_OVER  (ABORTED (PLAYER_QUIT))
+16:08:05 [TX] bob(P2) <- GAME_OVER
+16:08:05 [FSM] GAME_OVER -> LOBBY  (round aborted)
+16:08:05 [TX] bob(P2) <- LOBBY_WAIT
+16:08:06 [NET] Shutting down, notifying 1 client(s)
+16:08:06 [TX] bob(P2) <- DISCONNECT
+16:08:06 [NET] Closed bob(-) (SERVER_SHUTDOWN), 0 open
+16:08:06 [FSM] LOBBY -> STOPPED  (server shutdown)
+[process exited with status 0]
+
+########################################################################
+# TERMINAL 2 - CLIENT 1 (alice)
+########################################################################
+$ python3 client.py -i localhost -p 5050 -u alice
+[*] Resolved localhost -> 127.0.0.1
+[*] Connected. Joining as 'alice'...
+[+] Welcome, alice! You are Player 1.
+[LOBBY] Players: alice. Waiting for 1 more player to join...
+[LOBBY] Players: alice, bob. Lobby full, starting!
+
+============================================================
+  ROUND 1  |  9-letter word  |  6 shared strikes  |  30s per turn
+  Team: P1 alice (you)  &  P2 bob
+  Player 2 (bob) guesses first.
+============================================================
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ _ _ _ _ _ _ _ _
+        |     Strikes:  0/6  [......]
+        |     Wrong:    -
+        |     Found:    -
+        |     Turns used: 0
+  =========
+------------------------------------------------------------
+  ... Waiting for Player 2 (bob) to guess ...
+
+>> Player 2 (bob) guessed 'e' - wrong, +1 strike.
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ _ _ _ _ _ _ _ _
+    O   |     Strikes:  1/6  [X.....]
+        |     Wrong:    e
+        |     Found:    -
+        |     Turns used: 1
+  =========
+------------------------------------------------------------
+  >>> Your Turn, alice! Guess a letter or the whole word (30s). <<<
+Your guess> xyz12
+  Guesses may only use the letters a-z.
+Your guess> a
+
+>> You guessed 'a' - correct!
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ A _ _ _ _ _ _ _
+    O   |     Strikes:  1/6  [X.....]
+        |     Wrong:    e
+        |     Found:    a
+        |     Turns used: 2
+  =========
+------------------------------------------------------------
+  ... Waiting for Player 2 (bob) to guess ...
+
+>> Player 2 (bob) guessed 'o' - wrong, +1 strike.
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ A _ _ _ _ _ _ _
+    O   |     Strikes:  2/6  [XX....]
+    |   |     Wrong:    e, o
+        |     Found:    a
+        |     Turns used: 3
+  =========
+------------------------------------------------------------
+  >>> Your Turn, alice! Guess a letter or the whole word (30s). <<<
+Your guess> i
+
+>> You guessed 'i' - correct!
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ A _ _ _ I _ _ _
+    O   |     Strikes:  2/6  [XX....]
+    |   |     Wrong:    e, o
+        |     Found:    a, i
+        |     Turns used: 4
+  =========
+------------------------------------------------------------
+  ... Waiting for Player 2 (bob) to guess ...
+
+============================================================
+  *** YOU WIN! ***  Player 2 (bob) guessed the whole word.
+  The word was: BANDWIDTH
+  Turns used: 5   Strikes: 2/6
+  Team score - rounds: 1  wins: 1  losses: 0  best: 5 turns
+============================================================
+Play again? Type 'r' for a rematch or 'q' to quit (30s to decide).
+rematch> r
+[*] Rematch vote sent. Waiting for your teammate...
+
+============================================================
+  ROUND 2  |  9-letter word  |  6 shared strikes  |  30s per turn
+  Team: P1 alice (you)  &  P2 bob
+  You guess first.
+  Team score - rounds: 1  wins: 1  losses: 0  best: 5 turns
+============================================================
+------------------------------------------------------------
+    +---+     Round 2
+    |   |     Word:     _ _ _ _ _ _ _ _ _
+        |     Strikes:  0/6  [......]
+        |     Wrong:    -
+        |     Found:    -
+        |     Turns used: 0
+  =========
+------------------------------------------------------------
+  >>> Your Turn, alice! Guess a letter or the whole word (30s). <<<
+Your guess> e
+
+>> You guessed 'e' - wrong, +1 strike.
+------------------------------------------------------------
+    +---+     Round 2
+    |   |     Word:     _ _ _ _ _ _ _ _ _
+    O   |     Strikes:  1/6  [X.....]
+        |     Wrong:    e
+        |     Found:    -
+        |     Turns used: 1
+  =========
+------------------------------------------------------------
+  ... Waiting for Player 2 (bob) to guess ...
+
+>> Player 2 (bob) guessed 'a' - correct!
+------------------------------------------------------------
+    +---+     Round 2
+    |   |     Word:     _ _ A _ _ _ _ _ _
+    O   |     Strikes:  1/6  [X.....]
+        |     Wrong:    e
+        |     Found:    a
+        |     Turns used: 2
+  =========
+------------------------------------------------------------
+  >>> Your Turn, alice! Guess a letter or the whole word (30s). <<<
+Your guess> /quit
+[*] Left the game. Goodbye!
+[process exited with status 0]
+
+########################################################################
+# TERMINAL 3 - CLIENT 2 (bob)
+########################################################################
+$ python3 client.py -i localhost -p 5050 -u bob
+[*] Resolved localhost -> 127.0.0.1
+[*] Connected. Joining as 'bob'...
+[+] Welcome, bob! You are Player 2.
+[LOBBY] Players: alice, bob. Lobby full, starting!
+
+============================================================
+  ROUND 1  |  9-letter word  |  6 shared strikes  |  30s per turn
+  Team: P1 alice  &  P2 bob (you)
+  You guess first.
+============================================================
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ _ _ _ _ _ _ _ _
+        |     Strikes:  0/6  [......]
+        |     Wrong:    -
+        |     Found:    -
+        |     Turns used: 0
+  =========
+------------------------------------------------------------
+  >>> Your Turn, bob! Guess a letter or the whole word (30s). <<<
+Your guess> e
+
+>> You guessed 'e' - wrong, +1 strike.
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ _ _ _ _ _ _ _ _
+    O   |     Strikes:  1/6  [X.....]
+        |     Wrong:    e
+        |     Found:    -
+        |     Turns used: 1
+  =========
+------------------------------------------------------------
+  ... Waiting for Player 1 (alice) to guess ...
+s
+  Not your turn yet - waiting for Player 1 (alice).
+
+>> Player 1 (alice) guessed 'a' - correct!
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ A _ _ _ _ _ _ _
+    O   |     Strikes:  1/6  [X.....]
+        |     Wrong:    e
+        |     Found:    a
+        |     Turns used: 2
+  =========
+------------------------------------------------------------
+  >>> Your Turn, bob! Guess a letter or the whole word (30s). <<<
+Your guess> o
+
+>> You guessed 'o' - wrong, +1 strike.
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ A _ _ _ _ _ _ _
+    O   |     Strikes:  2/6  [XX....]
+    |   |     Wrong:    e, o
+        |     Found:    a
+        |     Turns used: 3
+  =========
+------------------------------------------------------------
+  ... Waiting for Player 1 (alice) to guess ...
+
+>> Player 1 (alice) guessed 'i' - correct!
+------------------------------------------------------------
+    +---+     Round 1
+    |   |     Word:     _ A _ _ _ I _ _ _
+    O   |     Strikes:  2/6  [XX....]
+    |   |     Wrong:    e, o
+        |     Found:    a, i
+        |     Turns used: 4
+  =========
+------------------------------------------------------------
+  >>> Your Turn, bob! Guess a letter or the whole word (30s). <<<
+Your guess> bandwidth
+
+============================================================
+  *** YOU WIN! ***  You guessed the whole word.
+  The word was: BANDWIDTH
+  Turns used: 5   Strikes: 2/6
+  Team score - rounds: 1  wins: 1  losses: 0  best: 5 turns
+============================================================
+Play again? Type 'r' for a rematch or 'q' to quit (30s to decide).
+rematch> r
+[*] Rematch vote sent. Waiting for your teammate...
+
+============================================================
+  ROUND 2  |  9-letter word  |  6 shared strikes  |  30s per turn
+  Team: P1 alice  &  P2 bob (you)
+  Player 1 (alice) guesses first.
+  Team score - rounds: 1  wins: 1  losses: 0  best: 5 turns
+============================================================
+------------------------------------------------------------
+    +---+     Round 2
+    |   |     Word:     _ _ _ _ _ _ _ _ _
+        |     Strikes:  0/6  [......]
+        |     Wrong:    -
+        |     Found:    -
+        |     Turns used: 0
+  =========
+------------------------------------------------------------
+  ... Waiting for Player 1 (alice) to guess ...
+
+>> Player 1 (alice) guessed 'e' - wrong, +1 strike.
+------------------------------------------------------------
+    +---+     Round 2
+    |   |     Word:     _ _ _ _ _ _ _ _ _
+    O   |     Strikes:  1/6  [X.....]
+        |     Wrong:    e
+        |     Found:    -
+        |     Turns used: 1
+  =========
+------------------------------------------------------------
+  >>> Your Turn, bob! Guess a letter or the whole word (30s). <<<
+Your guess> a
+
+>> You guessed 'a' - correct!
+------------------------------------------------------------
+    +---+     Round 2
+    |   |     Word:     _ _ A _ _ _ _ _ _
+    O   |     Strikes:  1/6  [X.....]
+        |     Wrong:    e
+        |     Found:    a
+        |     Turns used: 2
+  =========
+------------------------------------------------------------
+  ... Waiting for Player 1 (alice) to guess ...
+
+============================================================
+  Round aborted: your teammate quit.
+  The word was: TRANSPORT
+  Turns used: 2   Strikes: 1/6
+  Team score - rounds: 1  wins: 1  losses: 0  best: 5 turns
+============================================================
+[*] Returning to the lobby...
+[LOBBY] Players: bob. Waiting for 1 more player to join...
+
+[!] The server is shutting down. Goodbye!
+[process exited with status 0]
+
+########################################################################
+# TERMINAL 4 - DNS FAILURE CHECK (no DNS record for server.mayur.edu yet)
+########################################################################
+$ python3 client.py -i server.mayur.edu -p 5050
+[ERROR] Unable to resolve DNS hostname 'server.mayur.edu'.
+Please check your Cisco router DNS configuration ('ip dns server' / 'ip host') or verify domain spelling.
+[process exited with status 1]
