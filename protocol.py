@@ -35,6 +35,7 @@ DELIMITER = b"\n"
 MAX_STRIKES = 6
 TURN_TIMEOUT = 30           # seconds per turn
 REMATCH_TIMEOUT = 30        # seconds to vote for a rematch
+GRACE_PERIOD = 60           # seconds a dropped player's seat is held (Sprint 5)
 
 # Port range accepted on the command line (rubric: 1024-65535)
 MIN_PORT = 1024
@@ -42,6 +43,8 @@ MAX_PORT = 65535
 
 # Usernames: 1-16 characters, letters, digits, underscore or hyphen.
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+# Session tokens: 32 lowercase hex characters from secrets.token_hex(16).
+TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 LETTERS = frozenset(string.ascii_lowercase)
 
 # ---------------------------------------------------------------------------
@@ -59,10 +62,14 @@ ERROR = "ERROR"
 PING = "PING"
 PONG = "PONG"
 DISCONNECT = "DISCONNECT"
+# Sprint 5: stateful reconnection
+STATE_RESUME = "STATE_RESUME"     # server -> returning player: full snapshot
+PLAYER_STATUS = "PLAYER_STATUS"   # server -> others: teammate dropped/back
 
 ALL_TYPES = frozenset({
     JOIN, WELCOME, LOBBY_WAIT, GAME_START, GUESS, STATE_UPDATE,
     GAME_OVER, REMATCH, ERROR, PING, PONG, DISCONNECT,
+    STATE_RESUME, PLAYER_STATUS,
 })
 CLIENT_TO_SERVER = frozenset({JOIN, GUESS, REMATCH, PING, PONG, DISCONNECT})
 
@@ -79,6 +86,8 @@ ERROR_FATAL = {
     "UNKNOWN_TYPE": False,
     "UNSUPPORTED_VERSION": True,
     "FRAME_TOO_LARGE": True,
+    # Sprint 5: a JOIN named a held seat but had no valid session token.
+    "RESUME_REJECTED": True,
 }
 
 
@@ -210,6 +219,11 @@ def is_int(value) -> bool:
 def valid_username(name) -> bool:
     """Usernames are 1-16 letters, digits, '_' or '-'."""
     return isinstance(name, str) and bool(USERNAME_RE.match(name))
+
+
+def valid_token(token) -> bool:
+    """Session tokens are 32 lowercase hex characters."""
+    return isinstance(token, str) and bool(TOKEN_RE.match(token))
 
 
 def is_letters(text: str) -> bool:

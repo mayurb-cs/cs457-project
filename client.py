@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Co-op Hangman command-line client (CS 457 Sprint 3).
+"""Co-op Hangman command-line client (CS 457 Sprints 3-5).
 
 Usage:
     python3 client.py -h
     python3 client.py -i server.mayur.edu -p 5050
     python3 client.py -i localhost -p 5050 -u alice
+
+Reconnecting (Sprint 5): the server's WELCOME carries a secret session
+token, which the client saves to ``.hangman_<username>.session`` in the
+current directory. If the connection drops mid-game (Ctrl+C, closed
+terminal, network outage), run the same command again with the same
+username within the server's grace period (default 60 s). The client
+sends the saved token in JOIN, the server replies with STATE_RESUME, and
+the game continues with the same board, strikes, scores and turn.
+``/quit`` is a deliberate leave: it sends DISCONNECT and deletes the token.
 
 The server hostname is resolved through DNS with socket.gethostbyname();
 no IP address is hard-coded. If resolution fails, the client prints a
@@ -23,9 +32,11 @@ owned by a single thread:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import queue
 import socket
+import struct
 import sys
 import threading
 import time
@@ -69,6 +80,7 @@ class ClientState:
     MY_TURN = "MY_TURN"
     GAME_OVER = "GAME_OVER"
     REMATCH_WAIT = "REMATCH_WAIT"
+    PAUSED = "PAUSED"          # Sprint 5: teammate dropped, seat is held
 
 
 def say(text: str = "") -> None:
@@ -95,7 +107,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         epilog="examples:\n"
                "  python3 client.py -i server.mayur.edu -p 5050\n"
                "  python3 client.py -i localhost -p 5050 -u alice\n\n"
-               "in-game commands: /help  /board  /quit",
+               "reconnecting: if you drop mid-game (Ctrl+C, closed window,\n"
+               "network loss), run the same command with the same -u name\n"
+               "within the grace period to resume the game.\n\n"
+               "in-game commands: /help  /board  /quit (leave for good)",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "-i", "--host", dest="hostname", required=True,
@@ -112,7 +127,57 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "-v", "--verbose", action="store_true",
         help="also print every raw protocol frame sent and received")
+    parser.add_argument(
+        "--no-resume", action="store_true",
+        help="ignore any saved session token and join as a new player")
     return parser.parse_args(argv)
+
+
+# ---------------------------------------------------------------------------
+# Session token storage (Sprint 5 reconnection)
+# ---------------------------------------------------------------------------
+class SessionStore:
+    """Keeps the server-issued session token in a small JSON file.
+
+    The token proves to the server that a new connection belongs to the
+    player who held the seat, so a stranger using the same username can't
+    take it. The file is tied to one server address and port.
+    """
+
+    def __init__(self, username: str, server_ip: str, port: int):
+        self.path = f".hangman_{username.lower()}.session"
+        self.server = f"{server_ip}:{port}"
+
+    def load(self) -> str | None:
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("server") != self.server:
+            return None
+        token = data.get("session_token")
+        return token if proto.valid_token(token) else None
+
+    def save(self, token) -> None:
+        if not proto.valid_token(token):
+            return
+        try:
+            # 0o600: only this user can read the token.
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                         0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"server": self.server,
+                           "session_token": token}, handle)
+        except OSError as exc:
+            say(f"[!] Could not save session token ({exc.strerror}); "
+                f"reconnecting will not be possible.")
+
+    def clear(self) -> None:
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
 
 
 def resolve_server(hostname: str) -> str:
@@ -177,10 +242,13 @@ class HangmanClient:
     """Runs the client FSM; every method here runs on the main thread."""
 
     def __init__(self, sock: socket.socket, username: str,
-                 verbose: bool = False):
+                 verbose: bool = False, store: SessionStore | None = None,
+                 resume_token: str | None = None):
         self.sock = sock
         self.username = username
         self.verbose = verbose
+        self.store = store
+        self.resume_token = resume_token
         self.events: queue.Queue = queue.Queue()
         self.state = ClientState.CONNECTING
         self.done = False
@@ -251,8 +319,14 @@ class HangmanClient:
     def run(self) -> int:
         threading.Thread(target=self.network_reader, daemon=True).start()
         threading.Thread(target=self.keyboard_reader, daemon=True).start()
-        say(f"[*] Connected. Joining as '{self.username}'...")
-        self.send(proto.JOIN, username=self.username)
+        if self.resume_token:
+            say(f"[*] Connected. Found a saved session for "
+                f"'{self.username}', asking the server to resume it...")
+            self.send(proto.JOIN, username=self.username,
+                      session_token=self.resume_token)
+        else:
+            say(f"[*] Connected. Joining as '{self.username}'...")
+            self.send(proto.JOIN, username=self.username)
 
         while not self.done:
             try:
@@ -309,17 +383,47 @@ class HangmanClient:
         if self.done:
             return
         self.send(proto.DISCONNECT, reason="QUIT")
+        if self.store:
+            self.store.clear()          # a deliberate leave gives up the seat
         say(f"[*] Left the game{f' ({why})' if why else ''}. Goodbye!")
         self.done = True
+
+    def abort(self) -> None:
+        """Ctrl+C: drop the connection abruptly, *without* DISCONNECT.
+
+        This simulates a crash or network failure. SO_LINGER with a zero
+        timeout makes close() send a TCP RST instead of a FIN, so the
+        server sees ConnectionResetError. The saved session token is kept
+        so the player can re-run client.py and resume.
+        """
+        self.done = True
+        say("\n[!] Interrupted: dropping the connection without QUIT.")
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                 struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        self.sock.close()
+        self.print_resume_hint()
 
     def lost(self, why: str) -> None:
         """Connection is gone: back to INIT, i.e. exit with status 1."""
         if self.done:
             return
         say(f"\n[!] Connection lost: {why}.")
+        self.print_resume_hint()
         self.set_state(ClientState.INIT)
         self.exit_code = 1
         self.done = True
+
+    def print_resume_hint(self) -> None:
+        """Only mid-round drops are resumable, so only hint then."""
+        in_round = self.state in (ClientState.GAME_START, ClientState.WAITING,
+                                  ClientState.MY_TURN, ClientState.PAUSED)
+        if self.store and self.player_id is not None and in_round:
+            say(f"[*] Your seat is held by the server for a short grace "
+                f"period. Re-run client.py with -u {self.username} to "
+                f"resume.")
 
     def close_socket(self) -> None:
         try:
@@ -341,6 +445,8 @@ class HangmanClient:
             proto.GAME_OVER: self.on_game_over,
             proto.ERROR: self.on_error,
             proto.DISCONNECT: self.on_disconnect,
+            proto.STATE_RESUME: self.on_state_resume,
+            proto.PLAYER_STATUS: self.on_player_status,
             proto.PING: lambda m: self.send(proto.PONG),
             proto.PONG: lambda m: None,
         }.get(msg_type)
@@ -356,9 +462,66 @@ class HangmanClient:
     def on_welcome(self, msg: dict) -> None:
         self.player_id = msg["player_id"]
         self.username = msg["username"]
+        if self.store:
+            self.store.save(msg.get("session_token"))
         self.set_state(ClientState.LOBBY)
+        if self.resume_token:
+            say("[*] No game was waiting for you (it may have ended), so "
+                "you joined as a new player.")
+            self.resume_token = None
         say(f"[+] Welcome, {self.username}! You are Player "
             f"{self.player_id}.")
+
+    def on_state_resume(self, msg: dict) -> None:
+        """Sprint 5: the server re-attached us to our held seat."""
+        self.player_id = msg["player_id"]
+        self.username = msg["username"]
+        if self.store:
+            self.store.save(msg.get("session_token"))
+        self.resume_token = None
+        self.round = msg["round"]
+        self.word_length = msg["word_length"]
+        self.max_strikes = msg["max_strikes"]
+        self.turn_timeout = msg["turn_timeout"]
+        self.names = {p["id"]: p["username"] for p in msg["players"]}
+        self.scoreboard = msg.get("scoreboard")
+        self.board = {key: msg[key] for key in (
+            "masked", "guessed", "wrong", "strikes", "turn_count",
+            "current_turn", "last_move")}
+        self.pending_seq = None
+        say()
+        say(RULE)
+        say(f"  STATE_RESUME: welcome back, {self.username}! You are "
+            f"Player {self.player_id} again.")
+        say(f"  Round {self.round} restored: {self.board['strikes']}/"
+            f"{self.max_strikes} strikes, {self.board['turn_count']} turns "
+            f"used, Player {self.board['current_turn']} to move.")
+        if self.scoreboard:
+            say("  " + self.score_line(self.scoreboard))
+        say(RULE)
+        if msg.get("paused"):
+            # No STATE_UPDATE follows until everyone is back, so draw now.
+            self.draw_board()
+            self.set_state(ClientState.PAUSED)
+            say(f"  Game paused: waiting for "
+                f"{', '.join(msg.get('waiting_for') or ['your teammate'])} "
+                f"to reconnect...")
+        else:
+            # The server sends a STATE_UPDATE right after this message,
+            # which draws the board and starts the turn.
+            self.set_state(ClientState.WAITING)
+
+    def on_player_status(self, msg: dict) -> None:
+        """Sprint 5: the teammate dropped or came back."""
+        name = msg.get("username") or f"Player {msg.get('player_id')}"
+        if msg["status"] == "DISCONNECTED":
+            self.pending_seq = None
+            self.set_state(ClientState.PAUSED)
+            say(f"\n[!] {name} disconnected ({msg.get('reason')}). Game "
+                f"paused; the server is holding their seat and the board "
+                f"for {msg.get('grace_seconds')}s.")
+        elif msg["status"] == "RECONNECTED":
+            say(f"\n[+] {name} reconnected! Resuming the game...")
 
     def on_lobby_wait(self, msg: dict) -> None:
         self.set_state(ClientState.LOBBY)
@@ -448,6 +611,8 @@ class HangmanClient:
         code, text = msg["code"], msg["message"]
         say(f"[SERVER] {code}: {text}")
         if msg.get("fatal"):
+            if code == "RESUME_REJECTED" and self.store:
+                self.store.clear()      # the saved token is no good
             if self.state == ClientState.CONNECTING:
                 say("[!] The server refused to let you join.")
             self.set_state(ClientState.INIT)
@@ -465,6 +630,8 @@ class HangmanClient:
     def on_disconnect(self, msg: dict) -> None:
         reason = msg.get("reason")
         if reason == "SERVER_SHUTDOWN":
+            if self.store:
+                self.store.clear()      # the game is gone with the server
             say("\n[!] The server is shutting down. Goodbye!")
         elif reason == "IDLE":
             say("\n[!] Disconnected by the server for being idle.")
@@ -502,6 +669,8 @@ class HangmanClient:
                 self.show_prompt("Type 'r' for a rematch or 'q' to quit: ")
         elif not command:
             return
+        elif self.state == ClientState.PAUSED:
+            say("  Game paused - waiting for your teammate to reconnect...")
         elif self.state in (ClientState.WAITING, ClientState.GAME_START):
             teammate = (self.board or {}).get("current_turn")
             if teammate is None:
@@ -610,14 +779,18 @@ def main(argv=None) -> int:
     server_ip = resolve_server(args.hostname)      # DNS, exits on failure
     say(f"[*] Resolved {args.hostname} -> {server_ip}")
     username = args.username or ask_username()
+    store = SessionStore(username, server_ip, args.port)
+    token = None if args.no_resume else store.load()
     sock = connect_to_server(args.hostname, server_ip, args.port)
-    client = HangmanClient(sock, username, verbose=args.verbose)
+    client = HangmanClient(sock, username, verbose=args.verbose,
+                           store=store, resume_token=token)
     try:
         return client.run()
     except KeyboardInterrupt:
-        client.quit("Ctrl-C")
-        client.close_socket()
-        return 0
+        # Ctrl+C is the "abrupt disconnect" from the Sprint 5 demo: no
+        # DISCONNECT frame, the seat stays held. Use /quit to really leave.
+        client.abort()
+        return 130
 
 
 if __name__ == "__main__":

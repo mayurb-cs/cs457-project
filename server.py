@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Co-op Hangman game server (CS 457 Sprint 3).
+"""Co-op Hangman game server (CS 457 Sprints 3-5).
 
 Usage:
     python3 server.py -h
     python3 server.py -p 5050
+    python3 server.py -p 5050 --grace 60
 
 Architecture (``concurrency_design.md``, Sprint 2): one thread runs a
 non-blocking event loop on ``selectors.DefaultSelector``. Each pass asks
@@ -18,13 +19,27 @@ Game logic follows the server FSM in ``fsm_specification.md`` (Sprint 1):
     INIT -> LOBBY -> GAME_START -> PLAYER_TURN -> EVALUATE_MOVE
          -> CHECK_GAME_END -> (PLAYER_TURN | GAME_OVER) -> CLEANUP
          -> (GAME_START on rematch | LOBBY)
+
+Sprint 5 adds stateful reconnection. If a seated player's socket drops
+mid-round (ConnectionResetError, BrokenPipeError, EOF without a QUIT, or
+an idle timeout), the server does not abort the round. It moves to PAUSED,
+keeps the Game and Scoreboard in memory, tells the teammate, and holds the
+seat for a grace period (default 60 s). A JOIN with the same username and
+the session token issued in WELCOME re-attaches the new socket to the
+seat; the player receives STATE_RESUME and play continues where it
+stopped. If the grace period runs out, the round is aborted as before.
+
+    PLAYER_TURN --(socket drop)--> PAUSED --(JOIN + token)--> PLAYER_TURN
+                                   PAUSED --(grace expired)--> GAME_OVER
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import logging
 import random
+import secrets
 import selectors
 import signal
 import socket
@@ -71,10 +86,13 @@ class State:
     CHECK_GAME_END = "CHECK_GAME_END"
     GAME_OVER = "GAME_OVER"
     CLEANUP = "CLEANUP"
+    PAUSED = "PAUSED"         # Sprint 5: a player dropped, seat is held
     STOPPED = "STOPPED"
 
     IN_ROUND = frozenset({GAME_START, PLAYER_TURN, EVALUATE_MOVE,
                           CHECK_GAME_END})
+    # States in which a dropped player keeps their seat for the grace period.
+    RESUMABLE = IN_ROUND | {PAUSED}
 
 
 log = logging.getLogger("server")
@@ -105,6 +123,28 @@ class Client:
             seat = f"P{self.player_id}" if self.player_id else "-"
             return f"{self.username}({seat})"
         return f"{self.addr[0]}:{self.addr[1]}"
+
+
+@dataclass
+class Session:
+    """A player's seat, which outlives any single TCP connection.
+
+    ``Client`` is one socket; ``Session`` is the player behind it. When the
+    socket drops mid-round the Session stays, marked TEMPORARILY_DISCONNECTED,
+    so a new socket that presents ``token`` can take the seat back.
+    """
+
+    player_id: int
+    username: str
+    token: str
+    connected: bool = True
+    drop_reason: str | None = None
+    dropped_at: float | None = None       # monotonic time of the drop
+    grace_deadline: float | None = None   # monotonic time the seat is freed
+
+    @property
+    def status(self) -> str:
+        return "CONNECTED" if self.connected else "TEMPORARILY_DISCONNECTED"
 
 
 @dataclass
@@ -174,11 +214,13 @@ class HangmanServer:
 
     def __init__(self, port: int, words=DEFAULT_WORDS,
                  turn_timeout: int = proto.TURN_TIMEOUT,
-                 rematch_timeout: int = proto.REMATCH_TIMEOUT):
+                 rematch_timeout: int = proto.REMATCH_TIMEOUT,
+                 grace_period: int = proto.GRACE_PERIOD):
         self.port = port
         self.words = tuple(words)
         self.turn_timeout = turn_timeout
         self.rematch_timeout = rematch_timeout
+        self.grace_period = grace_period   # 0 disables reconnection
 
         self.sel = selectors.DefaultSelector()
         self.lsock: socket.socket | None = None
@@ -186,7 +228,8 @@ class HangmanServer:
         self.wake_w: socket.socket | None = None
 
         self.clients: dict = {}      # fd -> Client, every open connection
-        self.seats: dict = {}        # player_id -> Client
+        self.seats: dict = {}        # player_id -> Client (connected only)
+        self.sessions: dict = {}     # player_id -> Session (incl. dropped)
         self.state = State.INIT
         self.game: Game | None = None
         self.scoreboard = Scoreboard()
@@ -310,9 +353,14 @@ class HangmanServer:
             data = client.sock.recv(RECV_SIZE)
         except (BlockingIOError, InterruptedError):
             return
-        except OSError:
-            return self.close(client, "RESET")
+        except OSError as exc:
+            # ConnectionResetError (peer sent RST), TimeoutError, etc.
+            # Log the real exception class: the server must not crash.
+            return self.socket_failed(client, "recv", exc)
         if not data:
+            # FIN without a DISCONNECT frame first: the peer went away.
+            log.warning("[NET] %s closed the connection (EOF) without "
+                        "sending DISCONNECT", client.label)
             return self.close(client, "EOF")
         client.last_recv = time.monotonic()
         if client.close_after_flush:
@@ -362,13 +410,21 @@ class HangmanServer:
             sent = client.sock.send(client.outbuf)
         except (BlockingIOError, InterruptedError):
             return
-        except OSError:
-            return self.close(client, "RESET")
+        except OSError as exc:
+            # BrokenPipeError / ConnectionResetError: peer is gone.
+            return self.socket_failed(client, "send", exc)
         del client.outbuf[:sent]
         if not client.outbuf:
             self.sel.modify(client.sock, selectors.EVENT_READ, data=client)
             if client.close_after_flush:
                 self.close(client, "FLUSHED")
+
+    def socket_failed(self, client: Client, op: str, exc: OSError) -> None:
+        """A socket call raised: log the exception class, then close."""
+        name = type(exc).__name__
+        log.warning("[NET] %s: caught %s on %s() (%s)", client.label, name,
+                    op, exc.strerror or exc)
+        self.close(client, name)
 
     def drop(self, client: Client, reason: str) -> None:
         """Close ``client`` once its queued bytes are sent.
@@ -403,14 +459,154 @@ class HangmanServer:
             self.release_seat(client, reason)
 
     def release_seat(self, client: Client, reason: str) -> None:
-        """Free a player's seat and let the game react to the departure."""
+        """A seated player's connection ended: hold the seat or free it.
+
+        An unplanned drop mid-round (anything but an explicit QUIT) keeps
+        the seat for the grace period so the player can come back. A QUIT,
+        or a drop outside a round, frees the seat as in Sprint 3.
+        """
+        if (self.state in State.RESUMABLE and reason != "QUIT"
+                and self.grace_period > 0 and self.game is not None):
+            return self.suspend_seat(client, reason)
         self.unseat(client)
         self.on_player_left(client, reason)
 
     def unseat(self, client: Client) -> None:
         if client.player_id is not None:
             self.seats.pop(client.player_id, None)
+            self.sessions.pop(client.player_id, None)
             client.player_id = None
+
+    # ------------------------------------- Sprint 5: stateful reconnection
+    def suspend_seat(self, client: Client, reason: str) -> None:
+        """Mark the player TEMPORARILY_DISCONNECTED and hold the game."""
+        player_id = client.player_id
+        session = self.sessions[player_id]
+        self.seats.pop(player_id, None)
+        client.player_id = None             # the dead socket owns no seat
+        now = time.monotonic()
+        session.connected = False
+        session.drop_reason = reason
+        session.dropped_at = now
+        session.grace_deadline = now + self.grace_period
+
+        if self.state != State.PAUSED:
+            self.cancel_timer("turn")       # nobody's clock runs while paused
+            self.transition(State.PAUSED,
+                            f"{session.username} dropped ({reason}), "
+                            f"holding seat {self.grace_period}s")
+        log.info("[RECONNECT] %s (P%d) is %s; seat held until grace expires "
+                 "in %ds", session.username, player_id, session.status,
+                 self.grace_period)
+        self.log_preserved_state()
+        self.arm_timer(f"grace:{player_id}", self.grace_period,
+                       lambda pid=player_id: self.on_grace_expired(pid))
+        self.arm_grace_reminder(player_id)
+        self.broadcast(proto.PLAYER_STATUS, player_id=player_id,
+                       username=session.username, status="DISCONNECTED",
+                       reason=reason, grace_seconds=self.grace_period)
+
+    def log_preserved_state(self) -> None:
+        """Print the in-memory game state (evidence for the Sprint 5 report)."""
+        g = self.game
+        sb = self.scoreboard.to_json()
+        log.info("[STATE] Preserved in memory: round=%d masked=%s "
+                 "guessed=%s wrong=%s strikes=%d/%d turn_count=%d "
+                 "current_turn=P%d score(wins=%d losses=%d)",
+                 g.round, g.masked, g.guessed, g.wrong, g.strikes,
+                 proto.MAX_STRIKES, g.turn_count, g.current_turn,
+                 sb["wins"], sb["losses"])
+        for pid in SEATS:
+            if pid in self.sessions:
+                s = self.sessions[pid]
+                log.info("[STATE]   P%d %-16s %s", pid, s.username, s.status)
+
+    def arm_grace_reminder(self, player_id: int) -> None:
+        """Log the remaining grace time every 15 s while a seat is held."""
+        def remind() -> None:
+            session = self.sessions.get(player_id)
+            if session is None or session.connected:
+                return
+            left = session.grace_deadline - time.monotonic()
+            if left <= 0:
+                return
+            log.info("[RECONNECT] Still holding P%d (%s): %.0fs left",
+                     player_id, session.username, left)
+            self.arm_timer(f"remind:{player_id}", min(15.0, left), remind)
+        self.arm_timer(f"remind:{player_id}", min(15.0, self.grace_period),
+                       remind)
+
+    def resume_session(self, client: Client, session: Session) -> None:
+        """Attach a new socket to a held seat and send STATE_RESUME."""
+        player_id = session.player_id
+        away_for = time.monotonic() - (session.dropped_at or time.monotonic())
+        self.cancel_timer(f"join:{client.fd}")
+        self.cancel_timer(f"grace:{player_id}")
+        self.cancel_timer(f"remind:{player_id}")
+        client.username = session.username
+        client.player_id = player_id
+        self.seats[player_id] = client
+        session.connected = True
+        session.drop_reason = session.dropped_at = None
+        session.grace_deadline = None
+        log.info("[RECONNECT] %s re-attached to seat P%d from %s:%d after "
+                 "%.1fs; game state intact", session.username, player_id,
+                 client.addr[0], client.addr[1], away_for)
+
+        g = self.game
+        waiting_for = [self.sessions[p].username for p in SEATS
+                       if p in self.sessions
+                       and not self.sessions[p].connected]
+        self.send(client, proto.STATE_RESUME,
+                  player_id=player_id, username=session.username,
+                  session_token=session.token,
+                  round=g.round, word_length=len(g.word),
+                  max_strikes=proto.MAX_STRIKES,
+                  turn_timeout=self.turn_timeout,
+                  players=self.player_list(), first_turn=g.first_turn,
+                  masked=g.masked, guessed=list(g.guessed),
+                  wrong=list(g.wrong), strikes=g.strikes,
+                  turn_count=g.turn_count, current_turn=g.current_turn,
+                  last_move=g.last_move,
+                  scoreboard=self.scoreboard.to_json(),
+                  paused=bool(waiting_for), waiting_for=waiting_for)
+        for pid, other in self.seats.items():
+            if pid != player_id:
+                self.send(other, proto.PLAYER_STATUS, player_id=player_id,
+                          username=session.username, status="RECONNECTED",
+                          reason=None, grace_seconds=0)
+        if waiting_for:
+            log.info("[RECONNECT] Still waiting for %s; game stays PAUSED",
+                     ", ".join(waiting_for))
+            return
+        # Everyone is back: restart the current player's turn. The board
+        # goes out without last_move so clients don't replay the old move.
+        self.begin_turn(f"{session.username} reconnected",
+                        replay_last_move=False)
+
+    def on_grace_expired(self, player_id: int) -> None:
+        """Nobody reclaimed the seat in time: abort the round as before."""
+        session = self.sessions.get(player_id)
+        if session is None or session.connected:
+            return
+        log.info("[RECONNECT] Grace period expired for %s (P%d); "
+                 "releasing seat", session.username, player_id)
+        self.sessions.pop(player_id, None)
+        self.cancel_timer(f"remind:{player_id}")
+        self.end_round("ABORTED", "PLAYER_DISCONNECTED")
+        self.return_to_lobby("grace period expired")
+
+    def forget_dropped_sessions(self) -> None:
+        """Free every held seat (used whenever the round is over)."""
+        for player_id, session in list(self.sessions.items()):
+            if not session.connected:
+                self.sessions.pop(player_id)
+                self.cancel_timer(f"grace:{player_id}")
+                self.cancel_timer(f"remind:{player_id}")
+
+    def player_list(self) -> list:
+        return [{"id": s, "username": self.sessions[s].username}
+                for s in SEATS if s in self.sessions]
 
     def send_error(self, client: Client, code: str, message: str,
                    ref_seq: int | None = None) -> None:
@@ -486,41 +682,101 @@ class HangmanServer:
     def handle_join(self, client: Client, msg: dict) -> None:
         """LOBBY: seat a new player; the second seat starts the game."""
         username = msg.get("username")
+        token = msg.get("session_token")
         if client.player_id is not None:
             return self.send_error(client, "WRONG_STATE",
                                    "you have already joined")
-        if len(self.seats) >= len(SEATS) or self.state != State.LOBBY:
-            return self.send_error(client, "LOBBY_FULL",
-                                   "a game is already in progress "
-                                   "with 2 players")
         if not proto.valid_username(username):
             return self.send_error(client, "INVALID_USERNAME",
                                    "username must be 1-16 letters, "
                                    "digits, '_' or '-'")
-        taken = {c.username.lower() for c in self.seats.values()}
-        if username.lower() in taken:
-            return self.send_error(client, "USERNAME_TAKEN",
-                                   f"'{username}' is already in the lobby")
 
-        player_id = min(s for s in SEATS if s not in self.seats)
+        # Sprint 5: is this a returning player? Match the name first, then
+        # require the secret token from WELCOME so nobody can take over a
+        # held seat just by typing the same username.
+        session = self.session_for(username)
+        if session is not None:
+            if not self.token_matches(session, token):
+                if session.connected:
+                    return self.send_error(
+                        client, "USERNAME_TAKEN",
+                        f"'{username}' is already in the game")
+                log.warning("[RECONNECT] Rejected JOIN for held seat P%d "
+                            "(%s) from %s:%d: %s session token",
+                            session.player_id, session.username,
+                            client.addr[0], client.addr[1],
+                            "missing" if token is None else "wrong")
+                return self.send_error(
+                    client, "RESUME_REJECTED",
+                    f"seat '{session.username}' is held for a "
+                    f"reconnecting player; a valid session token is "
+                    f"required")
+            if session.connected:
+                # Valid token but the server still thinks the old socket is
+                # alive (e.g. it vanished under packet loss without a FIN).
+                self.replace_stale_socket(session)
+            session = self.sessions.get(session.player_id)
+            if session is not None and not session.connected:
+                return self.resume_session(client, session)
+            # The old seat was freed (not mid-round): join as a new player.
+
+        if len(self.sessions) >= len(SEATS) or self.state != State.LOBBY:
+            return self.send_error(client, "LOBBY_FULL",
+                                   "a game is already in progress "
+                                   "with 2 players")
+
+        player_id = min(s for s in SEATS if s not in self.sessions)
         client.username = username
         client.player_id = player_id
         self.seats[player_id] = client
+        session = Session(player_id, username, secrets.token_hex(16))
+        self.sessions[player_id] = session
         self.cancel_timer(f"join:{client.fd}")
         log.info("[LOBBY] %s took seat %d (%d/2)",
-                 username, player_id, len(self.seats))
+                 username, player_id, len(self.sessions))
         self.send(client, proto.WELCOME, player_id=player_id,
-                  username=username)
+                  username=username, session_token=session.token)
         self.broadcast_lobby_wait()
         self.transition(State.LOBBY,
-                        f"JOIN accepted ({len(self.seats)} of 2)")
-        if len(self.seats) == len(SEATS):
+                        f"JOIN accepted ({len(self.sessions)} of 2)")
+        if len(self.sessions) == len(SEATS):
             self.start_round("second JOIN accepted (2 of 2)")
+
+    def session_for(self, username: str) -> Session | None:
+        for session in self.sessions.values():
+            if session.username.lower() == username.lower():
+                return session
+        return None
+
+    @staticmethod
+    def token_matches(session: Session, token) -> bool:
+        # compare_digest takes the same time whether or not the token
+        # matches, so the token can't be guessed by timing replies.
+        return (proto.valid_token(token)
+                and hmac.compare_digest(token, session.token))
+
+    def replace_stale_socket(self, session: Session) -> None:
+        """Close an old socket whose owner has already reconnected."""
+        old = self.seats.get(session.player_id)
+        if old is None:
+            return
+        log.info("[RECONNECT] %s reconnected while old socket %s:%d still "
+                 "looked open; closing the stale socket", session.username,
+                 old.addr[0], old.addr[1])
+        # release_seat() holds the seat mid-round (-> PAUSED) or frees it
+        # otherwise; then close the socket without a second seat reaction.
+        self.release_seat(old, "REPLACED")
+        old.player_id = None
+        self.close(old, "REPLACED")
 
     def handle_guess(self, client: Client, msg: dict) -> None:
         """PLAYER_TURN -> EVALUATE_MOVE -> CHECK_GAME_END."""
         seq = msg.get("seq")
         ref_seq = seq if proto.is_int(seq) else None
+        if self.state == State.PAUSED:
+            return self.send_error(client, "WRONG_STATE",
+                                   "game is paused until your teammate "
+                                   "reconnects", ref_seq)
         if self.state != State.PLAYER_TURN:
             return self.send_error(client, "WRONG_STATE",
                                    "no turn is in progress", ref_seq)
@@ -600,7 +856,8 @@ class HangmanServer:
 
     # ------------------------------------------------------- game flow
     def broadcast_lobby_wait(self) -> None:
-        players = [self.seats[s].username for s in SEATS if s in self.seats]
+        players = [self.sessions[s].username for s in SEATS
+                   if s in self.sessions]
         self.broadcast(proto.LOBBY_WAIT, players=players,
                        needed=len(SEATS) - len(players))
 
@@ -621,8 +878,7 @@ class HangmanServer:
         log.info("[GAME] Round %d: hidden word '%s' (%d letters), "
                  "Player %d goes first", self.game.round, self.game.word,
                  len(self.game.word), first)
-        players = [{"id": s, "username": self.seats[s].username}
-                   for s in SEATS]
+        players = self.player_list()
         self.broadcast(proto.GAME_START, round=self.game.round,
                        word_length=len(self.game.word),
                        max_strikes=proto.MAX_STRIKES,
@@ -631,21 +887,22 @@ class HangmanServer:
                        scoreboard=self.scoreboard.to_json())
         self.begin_turn("first turn")
 
-    def begin_turn(self, why: str) -> None:
+    def begin_turn(self, why: str, replay_last_move: bool = True) -> None:
         """Enter PLAYER_TURN, broadcast the board, arm the turn timer."""
         self.transition(State.PLAYER_TURN,
                         f"{why}, Player {self.game.current_turn} to move")
-        self.broadcast_state()
+        self.broadcast_state(replay_last_move)
         token = self.game.turn_id
         self.arm_timer("turn", self.turn_timeout,
                        lambda: self.on_turn_timeout(token))
 
-    def broadcast_state(self) -> None:
+    def broadcast_state(self, include_last_move: bool = True) -> None:
         g = self.game
         self.broadcast(proto.STATE_UPDATE, masked=g.masked,
                        guessed=list(g.guessed), wrong=list(g.wrong),
                        strikes=g.strikes, turn_count=g.turn_count,
-                       current_turn=g.current_turn, last_move=g.last_move)
+                       current_turn=g.current_turn,
+                       last_move=g.last_move if include_last_move else None)
 
     def on_turn_timeout(self, token: int) -> None:
         """30 s passed without a move: the turn counts but adds no strike."""
@@ -707,7 +964,9 @@ class HangmanServer:
     def on_player_left(self, client: Client, reason: str) -> None:
         """React to a seated player leaving, based on the FSM state."""
         log.info("[LOBBY] %s left the game (%s)", client.username, reason)
-        if self.state in State.IN_ROUND:
+        if self.state in State.RESUMABLE:
+            # In-round QUIT (or a drop with --grace 0), or the remaining
+            # player quitting while their teammate's seat is held.
             self.end_round("ABORTED", "PLAYER_QUIT" if reason == "QUIT"
                            else "PLAYER_DISCONNECTED")
             self.return_to_lobby("round aborted")
@@ -721,6 +980,7 @@ class HangmanServer:
         """Reset the pair's scoreboard and wait for a new partner."""
         self.cancel_timer("turn")
         self.cancel_timer("rematch")
+        self.forget_dropped_sessions()     # no round left to resume
         self.game = None
         self.scoreboard = Scoreboard()
         self.used_words.clear()
@@ -776,7 +1036,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                     "0.0.0.0 so clients on any interface can connect.",
         epilog="examples:\n"
                "  python3 server.py -p 5050\n"
-               "  python3 server.py -p 5050 -v       # also log PING/PONG",
+               "  python3 server.py -p 5050 -v       # also log PING/PONG\n"
+               "  python3 server.py -p 5050 -g 90    # hold seats 90 s",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "-p", "--port", required=True, type=proto.port_type,
@@ -794,12 +1055,19 @@ def parse_args(argv=None) -> argparse.Namespace:
         metavar="SEC",
         help="seconds to vote for a rematch (default: %(default)s)")
     parser.add_argument(
+        "-g", "--grace", type=int, default=proto.GRACE_PERIOD,
+        metavar="SEC",
+        help="seconds a dropped player's seat and game state are held "
+             "for reconnection; 0 disables (default: %(default)s)")
+    parser.add_argument(
         "-v", "--verbose", action="store_true",
         help="debug logging, including PING/PONG heartbeats")
     args = parser.parse_args(argv)
     for name in ("turn_timeout", "rematch_timeout"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be at least 1")
+    if args.grace < 0:
+        parser.error("--grace must be 0 or more")
     return args
 
 
@@ -810,7 +1078,8 @@ def main(argv=None) -> int:
         format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
         stream=sys.stdout)
     server = HangmanServer(args.port, load_words(args.words),
-                           args.turn_timeout, args.rematch_timeout)
+                           args.turn_timeout, args.rematch_timeout,
+                           args.grace)
     try:
         server.start()
     except OSError as exc:
